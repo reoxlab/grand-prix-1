@@ -6,3 +6,6 @@ __pycache__/
 .cache/
 # Fotogramas generados (regenerables con render_pistas.py)
 out/frames/
+
+# Grafo local de Graphify (regenerable)
+graphify-out/
