@@ -230,3 +230,70 @@ def test_pistas_clave_y_detalles_definidos():
         assert clave in CLAVES_24
         g = rp.preparar_geometria(registro.construir_pista(clave))
         assert rps.CURVA_DETALLE[clave] in dict(g.hitos), clave
+
+
+def test_modo_urbano_monaco_sin_pasto_ni_gravilla(geoms):
+    """Monaco se renderiza en modo urbano: grises urbanos, muros y pianos en curva."""
+    assert rp.es_pista_urbana("monaco")
+    assert not rp.es_pista_urbana("italia")
+
+    img, info = rp.renderizar_pista("monaco", 640, 360, rotulos=False, titulo=False)
+    assert info["urbano"] is True
+    f = img.astype(int)
+    # Sin pasto verde ni gravilla beige fuera de la pista/pianos en el entorno urbano.
+    fuera = ~info["mascara_pista"]
+    ff = f[fuera]
+    verde = ff[:, 1] - ff[:, 0]
+    assert (verde > 20).mean() == 0.0
+    gravilla = (ff[:, 0] - ff[:, 2] > 28) & (ff[:, 1] > 110)
+    assert gravilla.mean() == 0.0
+
+    # Pianos rojos en Loews y muros claros visibles alrededor de la pista.
+    g = geoms["monaco"]
+    s_loews = dict(g.hitos)["Loews (horquilla)"]
+    vista = rp.vista_detalle(g, s_loews, 5.0, 480, 270)
+    det, _ = rp.renderizar(g, vista, rp.Opciones(vineta=False, grano=False))
+    fd = det.astype(int)
+    rojos = (fd[..., 0] > 150) & (fd[..., 1] < 70) & (fd[..., 2] < 70)
+    assert rojos.sum() > 100
+    # Muros de hormigon claros junto a la pista (tonos grises altos sin tinte).
+    muros = (fd[..., 0] > 160) & (np.abs(fd[..., 0] - fd[..., 2]) < 15)
+    assert muros.sum() > 200
+
+
+def test_modo_urbano_reutilizable_en_otros_circuitos(geoms):
+    """El modo urbano funciona para otros callejeros y se puede forzar por opcion."""
+    for clave in ("azerbaiyan", "singapur", "las-vegas"):
+        assert rp.es_pista_urbana(clave), clave
+
+    g_it = geoms["italia"]
+    v_it = rp.vista_ajustada(g_it, 320, 180, margen=(10, 10, 10, 10))
+    img_urb, info_urb = rp.renderizar(g_it, v_it, rp.Opciones(urbano=True, grano=False))
+    assert info_urb["urbano"] is True
+    assert ((img_urb[..., 1].astype(int) - img_urb[..., 0].astype(int)) > 20).mean() == 0.0
+
+    g_mo = geoms["monaco"]
+    v_mo = rp.vista_ajustada(g_mo, 320, 180, margen=(10, 10, 10, 10))
+    _, info_perm = rp.renderizar(g_mo, v_mo, rp.Opciones(urbano=False, grano=False))
+    assert info_perm["urbano"] is False
+
+
+def test_escapes_asfalto_con_textura_no_gris_plano(geoms):
+    """Los escapes de asfalto (Eau Rouge) tienen textura a escala general y de detalle."""
+    g = geoms["belgica"]
+    s_eau = dict(g.hitos)["Eau Rouge"]
+    for escala in (5.0, 1.0):
+        vista = rp.vista_detalle(g, s_eau, escala, 480, 270)
+        img, _ = rp.renderizar(g, vista, rp.Opciones(vineta=False, grano=False))
+        campos = rp._campos(g, vista)
+        i = campos["i"]
+        lado = np.where(campos["lat"] >= 0, 1, -1)
+        en_escape_asf = (
+            (g.escape_tipo[i] == rp.TIPO_ESCAPE_ASFALTO)
+            & (g.escape_lado[i] == lado)
+            & (campos["d"] > g.semiancho + 2.0)
+            & (campos["d"] < g.semiancho + g.escape_ancho[i] - 1.5)
+        ).reshape(270, 480)
+        assert en_escape_asf.sum() > 200, escala
+        pix = img[en_escape_asf]
+        assert float(pix.std()) > 4.0, (escala, float(pix.std()))

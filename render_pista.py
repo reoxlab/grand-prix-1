@@ -99,6 +99,12 @@ TIPO_ESCAPE_NINGUNO = 0
 TIPO_ESCAPE_GRAVA = 1
 TIPO_ESCAPE_ASFALTO = 2
 
+PISTAS_URBANAS: frozenset[str] = frozenset(
+    {"monaco", "azerbaiyan", "singapur", "las-vegas", "arabia"}
+)
+"""Claves de circuitos urbanos/callejeros que se renderizan con entorno de
+ciudad (calles, edificios, muros) en lugar de pasto y gravilla."""
+
 # --------------------------------------------------------------------------
 # Estructuras de datos
 # --------------------------------------------------------------------------
@@ -231,6 +237,9 @@ class Opciones:
         semilla: Semilla de ruido y grano.
         punto_prueba_s: Si no es None, s (m) donde dibujar un auto de
             referencia (5,5 x 2 m) para ver la escala.
+        urbano: Fuerza el modo urbano (``True``) o de circuito permanente
+            (``False``). Con ``None`` (por defecto) se detecta segun la
+            clave de la pista en :data:`PISTAS_URBANAS`.
     """
 
     exageracion: float = 1.0
@@ -241,6 +250,24 @@ class Opciones:
     meta: bool = True
     semilla: int = 7
     punto_prueba_s: float | None = None
+    urbano: bool | None = None
+
+
+def es_pista_urbana(clave: str, opc: Opciones | None = None) -> bool:
+    """Indica si una pista debe renderizarse en modo urbano.
+
+    Args:
+        clave: Clave de la pista en el registro (``"monaco"``, ``"italia"``...).
+        opc: Opciones visuales opcionales; si ``opc.urbano`` no es ``None``,
+            prevalece sobre la deteccion automatica por clave.
+
+    Returns:
+        ``True`` para circuito urbano (calles, edificios, muros) y ``False``
+        para circuito permanente (pasto y gravilla).
+    """
+    if opc is not None and opc.urbano is not None:
+        return bool(opc.urbano)
+    return clave in PISTAS_URBANAS
 
 
 # --------------------------------------------------------------------------
@@ -335,41 +362,57 @@ def fbm(
     return total
 
 
-def copas_arboles(x: np.ndarray, y: np.ndarray, celda: float, semilla: int) -> np.ndarray:
-    """Forma de copas redondas (ruido celular de Worley) para la arboleda.
+def copas_arboles(
+    x: np.ndarray,
+    y: np.ndarray,
+    celda: float,
+    semilla: int,
+    m_por_px: float = 0.2,
+) -> np.ndarray:
+    """Forma organica de copas de arboles (ruido celular perturbado).
 
-    Cada celda de lado ``celda`` aloja una copa con centro y radio
-    aleatorios; el valor es mas alto hacia el centro de la copa mas
-    cercana (con un desplazamiento hacia la luz, como si estuviera
-    iluminada) y 0 en los huecos entre copas.
+    Cada celda de lado ``celda`` aloja una copa de tamano variable (desde
+    brotes pequenos hasta copas grandes); la distancia al centro se deforma
+    con ruido de valor para evitar circulos perfectos y el borde se difumina
+    suavemente hacia la sombra del follaje.
 
     Args:
         x: X del mundo (m), arreglo 1D.
         y: Y del mundo (m), arreglo 1D.
-        celda: Lado (m) de la celda; el diametro de copa es ~0,7 de este.
+        celda: Lado (m) de la celda base.
         semilla: Semilla del patron.
+        m_por_px: Tamano del pixel en metros, para suavizar el borde segun zoom.
 
     Returns:
-        float32 en [0, 1] con el brillo de copa en cada punto.
+        float32 en [0, 1] con la iluminacion y cobertura de copa en cada punto.
     """
     u = x / celda
     v = y / celda
     iu = np.floor(u).astype(np.int64)
     iv = np.floor(v).astype(np.int64)
+    # Perturbacion organica del contorno para romper la forma circular exacta.
+    lobulo = (
+        ruido_red(u * 2.6, v * 2.6, semilla + 41) - 0.5
+        + 0.45 * (ruido_red(u * 5.4, v * 5.4, semilla + 43) - 0.5)
+    )
+    borde_suave = max(0.14, 1.5 * m_por_px / celda)
     mejor = np.zeros(x.shape, dtype=np.float32)
     for dj in (-1, 0, 1):
         for di in (-1, 0, 1):
             cu = iu + di
             cv = iv + dj
-            ox = _hash_red(cu, cv, semilla) * 0.7 + 0.15
-            oy = _hash_red(cu, cv, semilla + 17) * 0.7 + 0.15
-            rad = _hash_red(cu, cv, semilla + 31) * 0.22 + 0.30
+            ox = _hash_red(cu, cv, semilla) * 0.72 + 0.14
+            oy = _hash_red(cu, cv, semilla + 17) * 0.72 + 0.14
+            # Tamano variado entre copas pequenas y grandes.
+            rad = _hash_red(cu, cv, semilla + 31) * 0.34 + 0.18
             ddx = u - (cu + ox)
             ddy = v - (cv + oy)
             dist = np.sqrt(ddx * ddx + ddy * ddy)
-            # luz desde el noroeste: el brillo se desplaza hacia (-x, +y)
-            luz = 1.0 - 0.55 * np.clip(dist / rad, 0.0, 1.0) + 0.18 * (-ddx * 0.62 + ddy * 0.78) / rad
-            val = np.clip(luz, 0.0, 1.0) * (dist < rad)
+            dist_org = dist + 0.13 * lobulo * np.minimum(dist / np.maximum(rad, 0.12) + 0.25, 1.2)
+            # Luz desde el noroeste y borde difuminado en lugar de corte duro.
+            luz = 0.92 - 0.48 * np.clip(dist / rad, 0.0, 1.0) + 0.18 * (-ddx * 0.62 + ddy * 0.78) / rad
+            borde_copa = _rampa((rad - dist_org) / borde_suave)
+            val = np.clip(luz, 0.0, 1.0) * borde_copa
             mejor = np.maximum(mejor, val.astype(np.float32))
     return mejor
 
@@ -659,6 +702,481 @@ def _mezcla(base: np.ndarray, color: np.ndarray, alfa: np.ndarray) -> np.ndarray
     return base
 
 
+def _textura_asfalto(
+    xa: np.ndarray,
+    ya: np.ndarray,
+    sa: np.ndarray,
+    qa: np.ndarray,
+    k: float,
+    m_px: float,
+    sem: int,
+    base: np.ndarray,
+    rng: np.random.Generator | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Genera textura multi-escala de asfalto (parches, vetas y grano fino).
+
+    Compartida por el asfalto de pista y por los escapes pavimentados para que
+    ninguna zona de asfalto se vea como gris plano, tanto en vistas generales
+    como en acercamientos de detalle.
+
+    Args:
+        xa: Coordenadas X del mundo (m).
+        ya: Coordenadas Y del mundo (m).
+        sa: Longitud de arco (m).
+        qa: Coordenada lateral con signo (unidades de pista).
+        k: Factor de exageracion visual.
+        m_px: Metros del mundo por pixel.
+        sem: Semilla base del ruido.
+        base: Color RGB base ``float32 (3,)``.
+        rng: Generador opcional para grano fino por pixel.
+
+    Returns:
+        Tupla ``(asf, fino)`` donde ``asf`` es ``float32 (N, 3)`` y ``fino``
+        es el ruido de alta frecuencia (reutilizable en lineas blancas).
+    """
+    asf = np.empty((len(xa), 3), dtype=np.float32)
+    asf[:] = base
+    suave = fbm(xa, ya, 24.0, 3, sem + 595, m_px)
+    parche = ruido_red(sa / 55.0, qa / 4.5, sem + 600) - 0.5
+    vetas = ruido_red(sa / (9.0 * k), qa / 0.7, sem + 610) - 0.5
+    fino = fbm(xa, ya, 0.9, 5, sem + 620, m_px)
+    asf *= (1.0 + 0.16 * suave + 0.16 * parche + 0.16 * vetas + 0.38 * fino)[:, None]
+    if rng is not None:
+        asf *= (1.0 + 0.05 * rng.standard_normal(len(xa)).astype(np.float32))[:, None]
+    return asf, fino
+
+
+def _fondo_urbano(
+    X: np.ndarray,
+    Y: np.ndarray,
+    geom: GeometriaPista,
+    k: float,
+    m_px: float,
+    opc: Opciones,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Genera el fondo gris urbano (calles, aceras, plazas y edificios).
+
+    Construye una traza de manzanas y edificios en coordenadas del mundo
+    (sin pasto ni gravilla). Los edificios se suprimen de forma integra si
+    su huella invadiria la pista o su corredor de seguridad, evitando cortes
+    artificiales. Si ``opc.sombras`` esta activo, proyecta sombras solares.
+
+    Args:
+        X: Coordenadas X del mundo (m), arreglo 1D de longitud N.
+        Y: Coordenadas Y del mundo (m), arreglo 1D de longitud N.
+        geom: Geometria preparada de la pista (con ``arbol`` KD).
+        k: Factor de exageracion visual de la pista.
+        m_px: Metros del mundo por pixel.
+        opc: Opciones visuales (usa ``semilla``, ``sombras``, ``grano``).
+        rng: Generador aleatorio determinista para el grano fino.
+
+    Returns:
+        Arreglo ``float32 (N, 3)`` con el entorno urbano en tonos grises.
+    """
+    N = len(X)
+    sem = opc.semilla
+    ang = 0.28
+    ca, sa = math.cos(ang), math.sin(ang)
+    uc = X * ca + Y * sa
+    vc = -X * sa + Y * ca
+
+    L_blq = 58.0
+    bi0 = int(math.floor(float(uc.min()) / L_blq)) - 1
+    bi1 = int(math.floor(float(uc.max()) / L_blq)) + 1
+    ni = bi1 - bi0 + 1
+
+    # Cada columna de manzanas desplaza sus transversales para crear cruces en T.
+    col_uc = np.floor(uc / L_blq).astype(np.int64)
+    vc_ef = vc + 26.0 * _hash_red(col_uc, np.zeros_like(col_uc), sem + 703)
+    bj0_ef = int(math.floor(float(vc_ef.min()) / L_blq)) - 1
+    bj1_ef = int(math.floor(float(vc_ef.max()) / L_blq)) + 1
+    nj_ef = bj1_ef - bj0_ef + 1
+    Bi, Bj = np.meshgrid(np.arange(bi0, bi1 + 1), np.arange(bj0_ef, bj1_ef + 1))
+    wu_col = np.where((Bi % 3) == 0, 10.0, 6.2) + 1.4 * _hash_red(Bi, Bi * 0, sem + 701)
+    wv_fil = np.where((Bj % 3) == 0, 9.0, 5.8) + 1.4 * _hash_red(Bi, Bj, sem + 702)
+    desfase_col = 26.0 * _hash_red(Bi, Bi * 0, sem + 703)
+    u_ini = Bi * L_blq + 0.5 * wu_col
+    u_fin = (Bi + 1) * L_blq - 0.5 * wu_col
+    v_ini = Bj * L_blq - desfase_col + 0.5 * wv_fil
+    v_fin = (Bj + 1) * L_blq - desfase_col - 0.5 * wv_fil
+
+    acera = 1.6
+    iu0 = u_ini + acera
+    iu1 = u_fin - acera
+    iv0 = v_ini + acera
+    iv1 = v_fin - acera
+
+    # Subdividimos cada manzana en 2 solares con orientacion y tamano variados.
+    split_u = _hash_red(Bi, Bj, sem + 705) > 0.5
+    frac = 0.36 + 0.28 * _hash_red(Bi, Bj, sem + 706)
+    callejon = 2.4
+
+    # Textura base de pavimento / calle urbana (gris oscuro neutro).
+    pav_macro = fbm(X, Y, 140.0, 3, sem + 750, m_px)
+    pav_fino = fbm(X, Y, 3.5, 5, sem + 755, m_px)
+    col = np.empty((N, 3), dtype=np.float32)
+    col[:] = np.array([66.0, 68.0, 72.0], dtype=np.float32)
+    col *= (1.0 + 0.16 * pav_macro + 0.22 * pav_fino)[:, None]
+
+    ii = np.clip(col_uc - bi0, 0, ni - 1)
+    jj = np.clip(np.floor(vc_ef / L_blq).astype(np.int64) - bj0_ef, 0, nj_ef - 1)
+
+    # Precalculamos los 2 edificios por manzana y verificamos que ninguna esquina toque la pista.
+    edif_datos: list[tuple[np.ndarray, ...]] = []
+    edif_mascaras: list[tuple[np.ndarray, np.ndarray]] = []
+    bloque_activo = np.zeros(Bi.shape, dtype=bool)
+    h_piso = np.zeros(N, dtype=np.float32)
+    margen_pista = k * (geom.semiancho + 6.0)
+    for sub in (0, 1):
+        if sub == 0:
+            su0 = iu0
+            su1 = np.where(split_u, iu0 + (iu1 - iu0) * frac - 0.5 * callejon, iu1)
+            sv0 = iv0
+            sv1 = np.where(split_u, iv1, iv0 + (iv1 - iv0) * frac - 0.5 * callejon)
+        else:
+            su0 = np.where(split_u, iu0 + (iu1 - iu0) * frac + 0.5 * callejon, iu0)
+            su1 = iu1
+            sv0 = np.where(split_u, iv0, iv0 + (iv1 - iv0) * frac + 0.5 * callejon)
+            sv1 = iv1
+
+        ret_u0 = 0.4 + 1.6 * _hash_red(Bi, Bj, sem + 710 + sub * 10)
+        ret_u1 = 0.4 + 1.6 * _hash_red(Bi, Bj, sem + 711 + sub * 10)
+        ret_v0 = 0.4 + 1.6 * _hash_red(Bi, Bj, sem + 712 + sub * 10)
+        ret_v1 = 0.4 + 1.6 * _hash_red(Bi, Bj, sem + 713 + sub * 10)
+        bu0 = su0 + ret_u0
+        bu1 = su1 - ret_u1
+        bv0 = sv0 + ret_v0
+        bv1 = sv1 - ret_v1
+
+        valido = (bu1 - bu0 > 7.5) & (bv1 - bv0 > 7.5) & (
+            _hash_red(Bi, Bj, sem + 715 + sub * 10) > 0.08
+        )
+        # Comprobamos centro y 4 esquinas para acercar edificios sin invadir el circuito.
+        cx_uv = 0.5 * (bu0 + bu1)
+        cy_uv = 0.5 * (bv0 + bv1)
+        for pu, pv in ((cx_uv, cy_uv), (bu0, bv0), (bu1, bv0), (bu0, bv1), (bu1, bv1)):
+            px_w = pu * ca - pv * sa
+            py_w = pu * sa + pv * ca
+            d_pt, _ = geom.arbol.query(np.column_stack([px_w.ravel(), py_w.ravel()]))
+            valido &= d_pt.reshape(Bi.shape) > margen_pista
+
+        bloque_activo |= valido
+        h_edif = np.where(
+            valido, 10.0 + 22.0 * _hash_red(Bi, Bj, sem + 720 + sub * 10), 0.0
+        ).astype(np.float32)
+        tono = _hash_red(Bi, Bj, sem + 730 + sub * 10)
+        edif_datos.append((bu0, bu1, bv0, bv1, valido, h_edif, tono))
+
+        d_b = np.minimum(
+            np.minimum(uc - bu0[jj, ii], bu1[jj, ii] - uc),
+            np.minimum(vc - bv0[jj, ii], bv1[jj, ii] - vc),
+        )
+        en_b = np.where(
+            valido[jj, ii], np.clip(d_b / max(m_px, 0.25) + 0.5, 0.0, 1.0), 0.0
+        ).astype(np.float32)
+        edif_mascaras.append((d_b, en_b))
+        h_piso = np.maximum(h_piso, np.where(d_b > 0, h_edif[jj, ii], 0.0))
+
+    # Aceras y plazas interiores solo en manzanas con edificios (sin recuadros vacios bajo la pista).
+    d_isla = np.minimum(
+        np.minimum(uc - u_ini[jj, ii], u_fin[jj, ii] - uc),
+        np.minimum(vc - v_ini[jj, ii], v_fin[jj, ii] - vc),
+    )
+    en_isla = np.where(
+        bloque_activo[jj, ii], np.clip(d_isla / max(m_px, 0.25) + 0.5, 0.0, 1.0), 0.0
+    ).astype(np.float32)
+    en_patio = np.where(
+        bloque_activo[jj, ii], np.clip((d_isla - acera) / max(m_px, 0.25) + 0.5, 0.0, 1.0), 0.0
+    ).astype(np.float32)
+    col_acera = np.array([102.0, 104.0, 104.0], dtype=np.float32) * (
+        1.0 + 0.12 * pav_macro + 0.18 * pav_fino
+    )[:, None]
+    col_patio = np.array([82.0, 84.0, 87.0], dtype=np.float32) * (
+        1.0 + 0.14 * pav_macro + 0.20 * pav_fino
+    )[:, None]
+    _mezcla(col, col_acera, en_isla)
+    _mezcla(col, col_patio, en_patio)
+
+    # Sombras proyectadas de edificios (antes de pintar los tejados superiores).
+    if opc.sombras:
+        sol_u = float(SOL_AZIMUT[0] * ca + SOL_AZIMUT[1] * sa)
+        sol_v = float(-SOL_AZIMUT[0] * sa + SOL_AZIMUT[1] * ca)
+        sombra_acc = np.zeros(N, dtype=np.float32)
+        for dist_s in (5.5, 11.5, 18.0):
+            us = uc + dist_s * sol_u
+            vs = vc + dist_s * sol_v
+            iis = np.clip(np.floor(us / L_blq).astype(np.int64) - bi0, 0, ni - 1)
+            vs_ef = vs + 26.0 * _hash_red(
+                np.floor(us / L_blq).astype(np.int64),
+                np.zeros_like(us, dtype=np.int64),
+                sem + 703,
+            )
+            jjs = np.clip(np.floor(vs_ef / L_blq).astype(np.int64) - bj0_ef, 0, nj_ef - 1)
+            h_vec = np.zeros(N, dtype=np.float32)
+            for bu0, bu1, bv0, bv1, valido, h_edif, _ in edif_datos:
+                en_s = (
+                    valido[jjs, iis]
+                    & (us >= bu0[jjs, iis])
+                    & (us <= bu1[jjs, iis])
+                    & (vs >= bv0[jjs, iis])
+                    & (vs <= bv1[jjs, iis])
+                )
+                h_vec = np.maximum(h_vec, np.where(en_s, h_edif[jjs, iis], 0.0))
+            sombra_acc += (h_vec > h_piso + dist_s * 1.10).astype(np.float32)
+        col *= (1.0 - 0.36 * (sombra_acc / 3.0))[:, None]
+
+    # Pintamos tejados (parapeto, volumen central y textura arquitectonica).
+    paleta = np.array(
+        [
+            [122.0, 125.0, 129.0],  # hormigon gris claro
+            [94.0, 98.0, 105.0],    # zinc / pizarra urbana
+            [134.0, 134.0, 132.0],  # grava de cubierta
+            [128.0, 119.0, 113.0],  # piedra / terracota apagada
+        ],
+        dtype=np.float32,
+    )
+    techo_tex = fbm(X, Y, 6.0, 4, sem + 760, m_px)
+    for (_, _, _, _, _, h_edif, tono), (d_b, en_b) in zip(edif_datos, edif_mascaras):
+        if not np.any(en_b > 0):
+            continue
+        ib = np.flatnonzero(en_b > 0)
+        idx_pal = np.clip((tono[jj[ib], ii[ib]] * len(paleta)).astype(np.int64), 0, len(paleta) - 1)
+        col_t = paleta[idx_pal].copy()
+        # Ligero brillo por altura y relieve de parapeto en el borde de cubierta.
+        alt_f = 0.92 + 0.14 * ((h_edif[jj[ib], ii[ib]] - 10.0) / 22.0)
+        db_sub = d_b[ib]
+        parapeto = np.where((db_sub > 0.0) & (db_sub < 1.3), 1.08, 1.0).astype(np.float32)
+        atico = np.where(db_sub > 5.0, 0.93, 1.0).astype(np.float32)
+        col_t *= (alt_f * parapeto * atico * (1.0 + 0.16 * techo_tex[ib]))[:, None]
+        sub_c = col[ib]
+        _mezcla(sub_c, col_t, en_b[ib])
+        col[ib] = sub_c
+
+    if opc.grano:
+        col *= (1.0 + 0.05 * rng.standard_normal(N).astype(np.float32))[:, None]
+    return col
+
+
+def _dibujar_muros_urbanos(
+    col: np.ndarray,
+    e: np.ndarray,
+    hw: float,
+    wp: np.ndarray,
+    w_esc: np.ndarray,
+    en_lado_esc: np.ndarray,
+    s_real: np.ndarray,
+    X: np.ndarray,
+    Y: np.ndarray,
+    geom: GeometriaPista,
+    i: np.ndarray,
+    lado: np.ndarray,
+    k: float,
+    ppu: float,
+    m_px: float,
+    opc: Opciones,
+    rng: np.random.Generator,
+) -> float:
+    """Dibuja escapes pavimentados compactos y muros/barreras urbanas continuas.
+
+    Sustituye la gravilla de circuito permanente por una zona de seguridad
+    pavimentada con textura de asfalto en las curvas mas exigentes y un muro
+    de hormigon/guardarrail continuo a ambos lados de la pista, con juntas y
+    sombra direccional.
+
+    Args:
+        col: Arreglo RGB ``float32 (N, 3)`` modificado in situ.
+        e: Distancia lateral al eje en unidades de pista.
+        hw: Semiancho de la pista (m).
+        wp: Ancho efectivo de piano en cada pixel (0 si no hay piano).
+        w_esc: Perfil geometrico de escape (m).
+        en_lado_esc: Mascara booleana indicando el lado exterior del escape.
+        s_real: Longitud de arco (m) del mundo en cada pixel.
+        X: X del mundo (m).
+        Y: Y del mundo (m).
+        geom: Geometria preparada.
+        i: Indice de muestra mas cercana por pixel.
+        lado: Signo lateral (+1 izquierda, -1 derecha).
+        k: Factor de exageracion visual.
+        ppu: Pixeles por unidad de pista.
+        m_px: Metros por pixel.
+        opc: Opciones visuales.
+        rng: Generador de grano.
+
+    Returns:
+        Margen extra (en unidades de pista) ocupado por los muros respecto al
+        borde del asfalto, util para la mascara de rotulos.
+    """
+    sem = opc.semilla
+    # Escapatoria pavimentada compacta en curvas (sin gravilla) suavizada por lado
+    # para que el muro fluya sin escalones ni muescas en cambios de direccion.
+    sigma_m = 18.0 / geom.paso
+    w_base = np.minimum(geom.escape_ancho * 0.22, 3.2)
+    w_izq_arr = gaussian_filter1d(np.where(geom.escape_lado == 1, w_base, 0.0), sigma_m, mode="wrap")
+    w_der_arr = gaussian_filter1d(np.where(geom.escape_lado == -1, w_base, 0.0), sigma_m, mode="wrap")
+    fi = np.clip(s_real / geom.paso, 0, geom.n - 1.001)
+    i0 = np.floor(fi).astype(np.int64)
+    i1 = (i0 + 1) % geom.n
+    t_i = (fi - i0).astype(np.float32)
+    w_izq = w_izq_arr[i0] * (1 - t_i) + w_izq_arr[i1] * t_i
+    w_der = w_der_arr[i0] * (1 - t_i) + w_der_arr[i1] * t_i
+    w_urb = np.where(lado == 1, w_izq, w_der)
+    margen_muro = np.maximum(wp, max(ANCHO_PIANO_EXT_M, 2.4 / ppu) + 0.25) + w_urb
+    ea = e - hw
+
+    # Asfalto de escapatoria / arcen entre el piano y el muro.
+    en_arcen = (e > hw) & (ea < margen_muro + 0.25)
+    if en_arcen.any():
+        ia = np.flatnonzero(en_arcen)
+        cob_a = np.clip((ea[ia] + 0.3) * ppu + 0.5, 0.0, 1.0) * np.clip(
+            (margen_muro[ia] - ea[ia]) * ppu + 0.5, 0.0, 1.0
+        )
+        col_a, _ = _textura_asfalto(
+            X[ia],
+            Y[ia],
+            s_real[ia],
+            (e[ia] * lado[ia]).astype(np.float32),
+            k,
+            m_px,
+            sem + 450,
+            np.array([64.0, 66.0, 70.0], dtype=np.float32),
+            rng if opc.grano else None,
+        )
+        sub = col[ia]
+        _mezcla(sub, col_a, cob_a.astype(np.float32))
+        col[ia] = sub
+
+    # Muro de hormigon continuo + barrera metalica a ambos lados de la pista.
+    ancho_muro = max(0.85, 2.3 / ppu)
+    m0 = margen_muro
+    m1 = margen_muro + ancho_muro
+
+    if opc.sombras:
+        en_sombra = (e > hw) & (ea >= m1 - 0.1) & (ea < m1 + 3.0)
+        if en_sombra.any():
+            is_ = np.flatnonzero(en_sombra)
+            n_x = geom.nx[i[is_]] * lado[is_]
+            n_y = geom.ny[i[is_]] * lado[is_]
+            a_favor = -(n_x * SOL_AZIMUT[0] + n_y * SOL_AZIMUT[1])
+            factor = 0.25 + 0.75 * np.clip(0.5 + 0.9 * a_favor, 0.0, 1.0)
+            somb = factor * np.exp(-(ea[is_] - m1[is_]) / 1.2)
+            col[is_] *= (1.0 - 0.45 * somb)[:, None]
+
+    en_muro = (e > hw) & (ea > m0 - 0.4) & (ea < m1 + 0.4)
+    if en_muro.any():
+        im = np.flatnonzero(en_muro)
+        cob_m = np.clip((ea[im] - m0[im]) * ppu + 0.5, 0.0, 1.0) * np.clip(
+            (m1[im] - ea[im]) * ppu + 0.5, 0.0, 1.0
+        )
+        t_m = np.clip((ea[im] - m0[im]) / max(ancho_muro, 1e-3), 0.0, 1.0)
+        # Cresta mas clara al centro del muro y juntas de bloques cada 4 m.
+        perfil = 0.90 + 0.22 * np.exp(-0.5 * ((t_m - 0.45) / 0.22) ** 2)
+        juntas = np.where((s_real[im] % 4.0) < 0.18, 0.78, 1.0).astype(np.float32)
+        tex_m = 1.0 + 0.14 * fbm(X[im], Y[im], 1.5, 3, sem + 780, m_px)
+        col_m = np.array([186.0, 188.0, 186.0], dtype=np.float32) * (
+            perfil * juntas * tex_m
+        )[:, None]
+        sub = col[im]
+        _mezcla(sub, col_m.astype(np.float32), cob_m.astype(np.float32))
+        col[im] = sub
+
+    return float(ancho_muro + 0.45)
+
+
+def _fondo_permanente(
+    X: np.ndarray,
+    Y: np.ndarray,
+    e: np.ndarray,
+    hw: float,
+    s_u: np.ndarray,
+    geom: GeometriaPista,
+    i: np.ndarray,
+    lado: np.ndarray,
+    ppu: float,
+    m_px: float,
+    vista: Vista,
+    opc: Opciones,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Genera el fondo de circuito permanente: pasto con siega, arboleda y sombra.
+
+    Args:
+        X: Coordenadas X del mundo (m).
+        Y: Coordenadas Y del mundo (m).
+        e: Distancia al eje en unidades de pista.
+        hw: Semiancho de la pista (m).
+        s_u: Longitud de arco en unidades de pista.
+        geom: Geometria preparada.
+        i: Indice de muestra mas cercana por pixel.
+        lado: Signo lateral (+1 izquierda, -1 derecha).
+        ppu: Pixeles por unidad de pista.
+        m_px: Metros por pixel.
+        vista: Camara actual.
+        opc: Opciones visuales.
+        rng: Generador de grano fino.
+
+    Returns:
+        Arreglo ``float32 (N, 3)`` con el pasto, arboleda y sombra de pista.
+    """
+    N = len(X)
+    sem = opc.semilla
+    borde = np.maximum(e - hw, 0.0)
+    ancho_banda = 7.0
+    fase_s = np.floor(s_u / 140.0) % 2  # cada ~140 u cambia el sentido de la siega
+    bandas = onda_cuadrada(borde / ancho_banda + 0.5 * fase_s, ancho_banda * ppu)
+    ang_f = 0.61
+    prox = X * math.cos(ang_f) + Y * math.sin(ang_f)
+    bandas_lejos = onda_cuadrada(prox / 26.0, 26.0 * vista.escala)
+    mezcla_lejos = _rampa((borde - 25.0) / 40.0).astype(np.float32)
+    bandas = bandas * (1 - mezcla_lejos) + bandas_lejos * mezcla_lejos
+
+    verde = np.array([54.0, 100.0, 38.0], dtype=np.float32)
+    col = np.empty((N, 3), dtype=np.float32)
+    col[:] = verde
+    zona = fbm(X, Y, 280.0, 3, sem + 100, m_px)
+    col[:, 0] *= 1.0 + 0.55 * zona
+    col[:, 1] *= 1.0 + 0.25 * zona
+    col[:, 2] *= 1.0 - 0.30 * zona
+    col *= (0.93 + 0.14 * bandas)[:, None]
+    lejania = 1.0 - 0.34 * (1.0 - np.exp(-borde / 75.0))
+    col *= lejania[:, None]
+    textura = fbm(X, Y, 6.0, 6, sem + 200, m_px)
+    col *= (1.0 + 0.34 * textura)[:, None]
+    if opc.grano:
+        col *= (1.0 + 0.07 * rng.standard_normal(N).astype(np.float32))[:, None]
+
+    if opc.arboles:
+        lejos = np.clip((borde - 34.0) / 30.0, 0.0, 1.0)
+        dens = fbm(X, Y, 15.0, 3, sem + 300, m_px) + 0.5
+        umbral = 0.69 - 0.26 * np.clip((borde - 40.0) / 160.0, 0.0, 1.0)
+        copa = _rampa((dens - umbral) / 0.18) * lejos
+        ia_t = np.flatnonzero(copa > 0.01)
+        if len(ia_t):
+            cel = 6.5
+            forma = copas_arboles(X[ia_t], Y[ia_t], cel, sem + 310, m_px)
+            detalle = fbm(X[ia_t], Y[ia_t], 1.6, 3, sem + 312, m_px) + 0.5
+            nitidez = float(np.clip((cel * vista.escala - 2.5) / 3.0, 0.0, 1.0))
+            shade = forma * (0.76 + 0.48 * detalle)
+            shade = nitidez * shade + (1 - nitidez) * 0.45
+            oscuro = np.array([16.0, 38.0, 20.0], dtype=np.float32)
+            claro = np.array([62.0, 100.0, 42.0], dtype=np.float32)
+            col_arbol = oscuro + (claro - oscuro) * np.clip(shade, 0, 1)[:, None]
+            # Borde de copa suavizado: mezcla mas tenue cuando forma es baja.
+            peso_copa = copa[ia_t] * (0.45 + 0.55 * np.clip(forma * 1.4, 0.0, 1.0))
+            sub = col[ia_t]
+            _mezcla(sub, col_arbol.astype(np.float32), peso_copa.astype(np.float32))
+            col[ia_t] = sub
+
+    if opc.sombras:
+        n_x = geom.nx[i] * lado
+        n_y = geom.ny[i] * lado
+        a_favor = -(n_x * SOL_AZIMUT[0] + n_y * SOL_AZIMUT[1])
+        factor = 0.30 + 0.70 * np.clip(0.5 + 0.9 * a_favor, 0.0, 1.0)
+        sombra = factor * np.exp(-borde / 5.5) * (e > hw)
+        col *= (1.0 - 0.42 * sombra)[:, None]
+    return col
+
+
 def _campos(geom: GeometriaPista, vista: Vista) -> dict[str, np.ndarray]:
     """Calcula, para cada pixel, su posicion respecto a la linea central.
 
@@ -698,7 +1216,8 @@ def renderizar(
     Returns:
         ``(imagen, info)``: ``imagen`` es ``uint8 (alto, ancho, 3)``;
         ``info`` trae ``escala``, ``exageracion``, ``mascara_pista`` (bool
-        alto x ancho, True donde hay asfalto o piano) y las unidades usadas.
+        alto x ancho, True donde hay asfalto, piano o muro), ``urbano``
+        (bool) y las unidades usadas.
     """
     opc = opc or Opciones()
     k = float(max(opc.exageracion, 1.0))
@@ -716,110 +1235,75 @@ def renderizar(
     rng = np.random.default_rng(opc.semilla)
     sem = opc.semilla
 
-    # ---------------- Pasto ----------------
-    borde = np.maximum(e - hw, 0.0)  # distancia al borde del asfalto
-    ancho_banda = 7.0
-    fase_s = np.floor(s_u / 140.0) % 2  # cada ~140 u cambia el sentido de la siega
-    bandas = onda_cuadrada(borde / ancho_banda + 0.5 * fase_s, ancho_banda * ppu)
-    # Siega en parcelas lejanas: franjas rectas con angulo propio por zona.
-    ang_f = 0.61
-    prox = X * math.cos(ang_f) + Y * math.sin(ang_f)
-    bandas_lejos = onda_cuadrada(prox / 26.0, 26.0 * vista.escala)
-    mezcla_lejos = _rampa((borde - 25.0) / 40.0).astype(np.float32)
-    bandas = bandas * (1 - mezcla_lejos) + bandas_lejos * mezcla_lejos
-
-    verde = np.array([54.0, 100.0, 38.0], dtype=np.float32)
-    col = np.empty((N, 3), dtype=np.float32)
-    col[:] = verde
-    zona = fbm(X, Y, 280.0, 3, sem + 100, m_px)
-    col[:, 0] *= 1.0 + 0.55 * zona
-    col[:, 1] *= 1.0 + 0.25 * zona
-    col[:, 2] *= 1.0 - 0.30 * zona
-    col *= (0.93 + 0.14 * bandas)[:, None]
-    lejania = 1.0 - 0.34 * (1.0 - np.exp(-borde / 75.0))
-    col *= lejania[:, None]
-    textura = fbm(X, Y, 6.0, 6, sem + 200, m_px)
-    col *= (1.0 + 0.34 * textura)[:, None]
-    if opc.grano:
-        col *= (1.0 + 0.07 * rng.standard_normal(N).astype(np.float32))[:, None]
-
-    if opc.arboles:
-        # Arboleda: manchas de copas (densidad a ~14 m) con textura de copas
-        # individuales de 2-4 m, claras arriba y oscuras en los huecos.
-        lejos = np.clip((borde - 34.0) / 30.0, 0.0, 1.0)
-        dens = fbm(X, Y, 15.0, 3, sem + 300, m_px) + 0.5
-        umbral = 0.69 - 0.26 * np.clip((borde - 40.0) / 160.0, 0.0, 1.0)
-        copa = _rampa((dens - umbral) / 0.16) * lejos
-        ia_t = np.flatnonzero(copa > 0.01)
-        if len(ia_t):
-            cel = 6.0
-            forma = copas_arboles(X[ia_t], Y[ia_t], cel, sem + 310)
-            detalle = ruido_red(X[ia_t] / 0.9, Y[ia_t] / 0.9, sem + 312)
-            # Con camara lejana las copas (< 3 px) se promedian a un tono medio.
-            nitidez = float(np.clip((cel * vista.escala - 2.5) / 3.0, 0.0, 1.0))
-            shade = forma * (0.75 + 0.5 * detalle)
-            shade = nitidez * shade + (1 - nitidez) * 0.45
-            oscuro = np.array([14.0, 34.0, 18.0], dtype=np.float32)
-            claro = np.array([60.0, 98.0, 42.0], dtype=np.float32)
-            col_arbol = oscuro + (claro - oscuro) * np.clip(shade, 0, 1)[:, None]
-            sub = col[ia_t]
-            _mezcla(sub, col_arbol.astype(np.float32), copa[ia_t].astype(np.float32))
-            col[ia_t] = sub
-
-    # ---------------- Sombra difusa de la pista sobre el pasto ----------------
-    if opc.sombras:
-        # Normal que sale de la pista hacia el pasto; la sombra cae a favor de -SOL.
-        n_x = geom.nx[i] * lado
-        n_y = geom.ny[i] * lado
-        a_favor = -(n_x * SOL_AZIMUT[0] + n_y * SOL_AZIMUT[1])  # >0: lado a la sombra
-        factor = 0.30 + 0.70 * np.clip(0.5 + 0.9 * a_favor, 0.0, 1.0)
-        sombra = factor * np.exp(-borde / 5.5) * (e > hw)
-        col *= (1.0 - 0.42 * sombra)[:, None]
+    urbano = es_pista_urbana(geom.clave, opc)
+    if urbano:
+        col = _fondo_urbano(X, Y, geom, k, m_px, opc, rng)
+    else:
+        col = _fondo_permanente(X, Y, e, hw, s_u, geom, i, lado, ppu, m_px, vista, opc, rng)
 
     # Pianos: ancho real, con un minimo en pixeles para que se vean en vistas
     # lejanas (a escala de detalle estos minimos no actuan).
     wp_ext = max(ANCHO_PIANO_EXT_M, 2.4 / ppu)
     wp_int = max(ANCHO_PIANO_INT_M, 2.6 / ppu)
     largo_bloque = max(LARGO_BLOQUE_PIANO_M, 3.0 / ppu)
+    ext_on = geom.piano_ext[i] & (lado == geom.lado_ext[i])
+    int_on = geom.piano_int[i] & (lado == -geom.lado_ext[i])
+    wp = np.where(ext_on, wp_ext, np.where(int_on, wp_int, 0.0))
 
-    # ---------------- Escapes (grava / asfalto claro) ----------------
     # Perfil de escape interpolado en s (evita escalones de 1 m a escala grande).
     fi = np.clip(F["s"] / geom.paso, 0, geom.n - 1.001)
     i0 = np.floor(fi).astype(np.int64)
     t_i = (fi - i0).astype(np.float32)
     w_esc = geom.escape_ancho[i0] * (1 - t_i) + geom.escape_ancho[np.minimum(i0 + 1, geom.n - 1)] * t_i
     en_lado_esc = geom.escape_lado[i] == lado
-    activo = (w_esc > 0.2) & en_lado_esc & (e > hw)
-    if activo.any():
-        ia = np.flatnonzero(activo)
-        ea = e[ia] - hw
-        piano_w = np.where(geom.piano_ext[i[ia]], wp_ext, 0.0)
-        irregular = 1.0 + 0.10 * (ruido_red(F["s"][ia] / 18.0, ea * 0 + 3.0, sem + 400) - 0.5)
-        limite = piano_w + w_esc[ia] * irregular
-        cob = np.clip((limite - ea) * ppu + 0.5, 0.0, 1.0) * np.clip((ea - piano_w + 0.5) * ppu + 0.5, 0.0, 1.0)
-        tipo = geom.escape_tipo[i[ia]]
-        xa, ya = X[ia], Y[ia]
-        # grava: beige con motas y rastrillado a lo largo de la pista
-        grano_g = fbm(xa, ya, 0.9, 4, sem + 410, m_px)
-        suave_g = fbm(xa, ya, 25.0, 2, sem + 415, m_px)
-        rastr = ruido_red(F["s"][ia] / 25.0, e[ia] / 0.45, sem + 420) - 0.5
-        col_g = np.array([156.0, 142.0, 114.0], dtype=np.float32) * (
-            1.0 + 0.30 * grano_g + 0.35 * suave_g + 0.14 * rastr
-        )[:, None]
-        if opc.grano:
-            col_g *= (1.0 + 0.10 * rng.standard_normal(len(ia)).astype(np.float32))[:, None]
-        # asfalto claro de escape
-        grano_a = fbm(xa, ya, 1.5, 4, sem + 430, m_px)
-        col_a = np.array([98.0, 100.0, 104.0], dtype=np.float32) * (1.0 + 0.30 * grano_a)[:, None]
-        col_e = np.where((tipo == TIPO_ESCAPE_GRAVA)[:, None], col_g, col_a).astype(np.float32)
-        sub = col[ia]
-        _mezcla(sub, col_e, cob.astype(np.float32))
-        col[ia] = sub
+
+    # ---------------- Escapes o muros urbanos ----------------
+    margen_mascara = 0.3 + max(wp_ext, wp_int)
+    if urbano:
+        margen_muro = _dibujar_muros_urbanos(
+            col, e, hw, wp, w_esc, en_lado_esc, F["s"], X, Y, geom, i, lado, k, ppu, m_px, opc, rng
+        )
+        margen_mascara = max(margen_mascara, margen_muro)
+    else:
+        activo = (w_esc > 0.2) & en_lado_esc & (e > hw)
+        if activo.any():
+            ia = np.flatnonzero(activo)
+            ea = e[ia] - hw
+            piano_w = np.where(geom.piano_ext[i[ia]], wp_ext, 0.0)
+            irregular = 1.0 + 0.10 * (ruido_red(F["s"][ia] / 18.0, ea * 0 + 3.0, sem + 400) - 0.5)
+            limite = piano_w + w_esc[ia] * irregular
+            cob = np.clip((limite - ea) * ppu + 0.5, 0.0, 1.0) * np.clip(
+                (ea - piano_w + 0.5) * ppu + 0.5, 0.0, 1.0
+            )
+            tipo = geom.escape_tipo[i[ia]]
+            xa, ya = X[ia], Y[ia]
+            # grava: beige con motas y rastrillado a lo largo de la pista
+            grano_g = fbm(xa, ya, 0.9, 4, sem + 410, m_px)
+            suave_g = fbm(xa, ya, 25.0, 2, sem + 415, m_px)
+            rastr = ruido_red(F["s"][ia] / 25.0, e[ia] / 0.45, sem + 420) - 0.5
+            col_g = np.array([156.0, 142.0, 114.0], dtype=np.float32) * (
+                1.0 + 0.30 * grano_g + 0.35 * suave_g + 0.14 * rastr
+            )[:, None]
+            if opc.grano:
+                col_g *= (1.0 + 0.10 * rng.standard_normal(len(ia)).astype(np.float32))[:, None]
+            # asfalto de escape con la misma textura multi-escala que la pista (nunca gris plano)
+            col_a, _ = _textura_asfalto(
+                xa,
+                ya,
+                F["s"][ia],
+                (e[ia] * lado[ia]).astype(np.float32),
+                k,
+                m_px,
+                sem + 430,
+                np.array([76.0, 78.0, 82.0], dtype=np.float32),
+                rng if opc.grano else None,
+            )
+            col_e = np.where((tipo == TIPO_ESCAPE_GRAVA)[:, None], col_g, col_a).astype(np.float32)
+            sub = col[ia]
+            _mezcla(sub, col_e, cob.astype(np.float32))
+            col[ia] = sub
 
     # ---------------- Pianos rojo/blanco ----------------
-    ext_on = geom.piano_ext[i] & (lado == geom.lado_ext[i])
-    int_on = geom.piano_int[i] & (lado == -geom.lado_ext[i])
-    wp = np.where(ext_on, wp_ext, np.where(int_on, wp_int, 0.0))
     zona_p = (wp > 0) & (e > hw - 0.3) & (e < hw + wp + 0.3)
     if zona_p.any():
         ip = np.flatnonzero(zona_p)
@@ -846,13 +1330,9 @@ def renderizar(
     qa = q[ia]
     sa = F["s"][ia]
     xa, ya = X[ia], Y[ia]
-    base = np.array([54.0, 56.0, 60.0], dtype=np.float32)
-    asf = np.empty((len(ia), 3), dtype=np.float32)
-    asf[:] = base
-    parche = ruido_red(sa / 70.0, qa / 5.0, sem + 600) - 0.5  # parches de asfalto distinto
-    vetas = ruido_red(sa / (9.0 * k), qa / 0.7, sem + 610) - 0.5  # vetas a lo largo de la pista
-    fino = fbm(xa, ya, 0.8, 4, sem + 620, m_px)
-    asf *= (1.0 + 0.16 * parche + 0.16 * vetas + 0.40 * fino)[:, None]
+    asf, fino = _textura_asfalto(
+        xa, ya, sa, qa, k, m_px, sem, np.array([54.0, 56.0, 60.0], dtype=np.float32)
+    )
     # Goma: dos huellas de rueda y una banda ancha siguiendo la trazada.
     off = geom.linea_off[i[ia]]
     qr = qa - off
@@ -886,7 +1366,7 @@ def renderizar(
 
     # ---------------- Auto de referencia (opcional) ----------------
     img = col.reshape(H, W, 3)
-    mascara = (e <= hw + 0.3 + max(wp_ext, wp_int)).reshape(H, W)
+    mascara = (e <= hw + margen_mascara).reshape(H, W)
 
     # ---------------- Vineta y grano final ----------------
     if opc.vineta:
@@ -902,6 +1382,7 @@ def renderizar(
         "exageracion": k,
         "mascara_pista": mascara,
         "px_por_unidad": ppu,
+        "urbano": urbano,
     }
     if opc.punto_prueba_s is not None:
         out = _dibujar_auto(out, geom, vista, k, opc.punto_prueba_s)
