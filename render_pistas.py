@@ -10,8 +10,9 @@ Salida en ``out/frames/``:
 
 - ``<clave>.png``: circuito completo (p. ej. ``italia.png``).
 - ``<clave>-detalle.png``: acercamiento a escala real (5 px/m) sobre una
-  curva representativa, solo para las 6 pistas clave. Sirve para revisar
-  pianos, escapes, asfalto y pasto sin el ensanche visual de la vista general.
+  curva representativa (una por pista, ver ``CURVA_DETALLE``). Sirve para
+  revisar pianos, escapes, asfalto y pasto sin el ensanche visual de la vista
+  general.
 
 La geometria sale del registro de neuro-engine y no se modifica.
 """
@@ -41,14 +42,36 @@ PISTAS_CLAVE: tuple[str, ...] = (
 """Las 6 pistas de entrega obligatoria."""
 
 CURVA_DETALLE: dict[str, str] = {
-    "italia": "Parabolica",
-    "austria": "Remus",
+    "australia": "Senna",
+    "china": "Caracol (T1)",
+    "japon": "130R (T15)",
+    "barein": "Michael Schumacher (T1)",
+    "arabia": "Curva 13 (peraltada)",
+    "miami": "Chicane (T14)",
     "monaco": "Loews (horquilla)",
+    "canada": "Muro de los Campeones (T13)",
+    "espana": "La Caixa (T10)",
+    "austria": "Remus",
     "gran-bretana": "Becketts (primera)",
     "belgica": "Eau Rouge",
+    "hungria": "Curva 1",
+    "paises-bajos": "Tarzan",
+    "italia": "Parabolica",
+    "madrid": "La Monumental",
+    "azerbaiyan": "Castillo (T8)",
+    "singapur": "Curva 13 (Anderson Bridge)",
+    "estados-unidos": "Curva 1 (subida)",
+    "mexico": "Curva 17 (Peraltada)",
     "brasil": "Curva 1 (Senna S)",
+    "las-vegas": "Curva 4 (Sphere)",
+    "catar": "Curva 1",
+    "abu-dabi": "Curva 5 (horquilla)",
 }
-"""Hito del registro sobre el que se centra el fotograma de detalle."""
+"""Hito del registro sobre el que se centra el fotograma de detalle.
+
+Una entrada por pista del calendario (24): la curva representativa de cada
+circuito, elegida entre los hitos del registro.
+"""
 
 
 def renderizar_una(args: tuple[str, str, bool]) -> tuple[str, float, list[str]]:

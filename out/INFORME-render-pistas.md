@@ -41,5 +41,47 @@ Ejecución de `.venv/bin/pytest -v` tras el último cambio de código: **12/12 e
 
 ## Qué quedó pendiente
 
-- Renderizar el resto de las 24 pistas del calendario si se requieren en `out/frames/` (solo se re-renderizaron las 6 pistas clave obligatorias en esta ronda).
 - Integrar `render_pista.py` dentro del simulador Pygame y la generación de vídeo largo del `SPEC.md` (siguiente fase del proyecto).
+
+---
+
+## Ronda 3 — Revisión visual de las 18 pistas restantes (`out/REVISION-18-ronda1.md`)
+
+### Qué se revisó
+
+Se inspeccionaron visualmente los 36 fotogramas nuevos en `out/frames/` (vista completa 1920×1080 + vista de detalle a 5 px/m) de las 18 pistas restantes del calendario: `australia`, `china`, `japon`, `barein`, `arabia` (urbano), `miami`, `canada`, `espana`, `hungria`, `paises-bajos`, `madrid` (urbano, añadido a `PISTAS_URBANAS`), `azerbaiyan` (urbano), `singapur` (urbano), `estados-unidos`, `mexico`, `las-vegas` (urbano), `catar` y `abu-dabi`.
+
+Las pistas urbanas (`arabia`, `madrid`, `azerbaiyan`, `singapur`, `las-vegas`) y los escapes de asfalto (`barein` Curva 5, `canada` Curva 11) se verificaron sin pasto/gravilla ni gris plano, con muros continuos y sin edificios invadiendo la pista.
+
+### Defectos encontrados y corregidos
+
+1. **Rótulo protagonista ausente en detalle (`miami-detalle.png`, `azerbaiyan-detalle.png`) y rótulos con ancla fuera de pantalla (`barein-detalle.png`, `espana-detalle.png`, `paises-bajos-detalle.png`, `singapur-detalle.png`, `estados-unidos-detalle.png`, `las-vegas-detalle.png`)**:
+   - En `render_pista.py` (`_agrupar_hitos_con_miembros`, `dibujar_rotulos`), cuando un complejo multi-hito tiene su punto medio `s_medio` fuera de una vista de detalle (`Chicane` en Miami, `Castillo` en Azerbaiyán), ahora se ancla en el vértice visible más centrado (`Chicane (T14)` y `Castillo (T8)`). Si ningún vértice del grupo cae dentro del fotograma, se omite el rótulo para evitar textos pegados al borde o junto a la escala (`Hugenholtz` sobre `50 m` en Países Bajos, `Curva 3` en el margen superior de Las Vegas, `Curva 2` en Baréin/EE. UU., `Curva 12` en España/Singapur).
+2. **Rótulos de complejos separados apuntando a una recta (`japon.png`, `espana.png`)**:
+   - `agrupar_hitos` incorpora `max_salto_m = 320.0` m: mantiene agrupados los complejos reales (`Ascari`, `S Curves`, `Caracol`, `Chicane`, `Castillo`, etc.) pero evita fusionar curvas homónimas separadas ~500 m (`First Curve` T1/T2 en Japón y `New Holland` T13/T14 en España), colocando cada rótulo sobre su curva correspondiente.
+3. **Cortes rectos en guillotina y muescas en escapes de gravilla (`japon`, `canada`, `miami` y pistas permanentes con curvas opuestas solapadas)**:
+   - `GeometriaPista`, `preparar_geometria`, `_dibujar_muros_urbanos` y `renderizar` calculan e interpolan los perfiles de escape de forma independiente por lado (`escape_izq_ancho`/`escape_izq_tipo` y `escape_der_ancho`/`escape_der_tipo`), con unión suave en solapes del mismo lado, eliminando los cortes abruptos en `Casio Triangle` / `130R` (`japon`, `japon-detalle.png`), `Muro de los Campeones` (`canada-detalle.png`), `mexico-detalle.png` y la muesca en V de `Chicane` (`miami-detalle.png`).
+4. **Costura discontinua en las franjas de siega del pasto (`*-detalle.png` de las 13 pistas permanentes revisadas)**:
+   - Se eliminó el salto discontinuo `fase_s = np.floor(s_u / 140.0) % 2` en `_fondo_permanente`, dejando franjas continuas en todo el circuito (incluidos `s = 0` y `s = 140`).
+
+### Resumen de cambios por pista (re-renderizados y verificados)
+
+- **`miami` (`miami.png`, `miami-detalle.png`)**: reaparece el rótulo `Chicane` sobre T14, se suaviza el perfil de gravilla entre curvas y desaparece la costura de siega.
+- **`azerbaiyan` (`azerbaiyan-detalle.png`)**: reaparece el rótulo `Castillo` sobre T8.
+- **`japon` (`japon.png`, `japon-detalle.png`)**: `First Curve` se muestra sobre T1 y T2 (no en mitad de la recta), los escapes de `Casio Triangle` y `130R` se estrechan suavemente sin corte en guillotina y la siega es continua.
+- **`espana` (`espana.png`, `espana-detalle.png`)**: `New Holland` se muestra sobre T13 y T14, se omite el rótulo fuera de cuadro `Curva 12` en detalle y la siega es continua.
+- **`canada` (`canada.png`, `canada-detalle.png`)**: desaparece el corte abrupto de gravilla en `Muro de los Campeones` y la costura de siega.
+- **`barein`, `paises-bajos`, `estados-unidos`, `singapur`, `las-vegas` (vistas de detalle)**: omitidos los rótulos cuyas anclas quedaban fuera del cuadro (`Curva 2`, `Hugenholtz`, `Curva 12`, `Curva 3`) y corregida la siega en los permanentes.
+- **`australia`, `china`, `hungria`, `mexico`, `catar`, `abu-dabi` (vistas general y detalle)**: corregida la continuidad de la siega y los solapes de escape por lado (p. ej. `mexico-detalle.png`).
+- **`arabia` (`arabia.png`, `arabia-detalle.png`), `madrid` (`madrid.png`, `madrid-detalle.png`)**: sin defectos tras añadir `madrid` a `PISTAS_URBANAS`.
+
+### Commits en `dev` (ronda 3)
+
+- Commits previos en `dev`: `b625a41`, `bb62c80`, `6ce6a81`, `f7aeb88`, `b5340cb`.
+- Commit de esta ronda en `dev`: revisión visual de las 18 pistas restantes (`out/REVISION-18-ronda1.md`), incorporación de `madrid` en `PISTAS_URBANAS`, definición de `CURVA_DETALLE` para las 24 pistas en `render_pistas.py`, correcciones en `render_pista.py`, 4 nuevas pruebas de regresión en `tests/test_render_pista.py` y actualización de este informe.
+
+### Tests (`pytest`)
+
+Se añadieron 4 pruebas de regresión en `tests/test_render_pista.py` (`test_rotulos_detalle_curva_protagonista_y_sin_anclas_fuera`, `test_agrupar_hitos_no_fusiona_rectas_largas`, `test_escapes_por_lado_sin_corte_guillotina`, `test_siega_continua_sin_salto_de_fase`) a las 12 existentes.
+
+Ejecución de `.venv/bin/pytest -v` tras los últimos cambios: **16/16 en verde** (`16 passed in 64.97s`).

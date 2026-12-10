@@ -100,10 +100,13 @@ TIPO_ESCAPE_GRAVA = 1
 TIPO_ESCAPE_ASFALTO = 2
 
 PISTAS_URBANAS: frozenset[str] = frozenset(
-    {"monaco", "azerbaiyan", "singapur", "las-vegas", "arabia"}
+    {"monaco", "azerbaiyan", "singapur", "las-vegas", "arabia", "madrid"}
 )
 """Claves de circuitos urbanos/callejeros que se renderizan con entorno de
-ciudad (calles, edificios, muros) en lugar de pasto y gravilla."""
+ciudad (calles, edificios, muros) en lugar de pasto y gravilla.
+
+Madrid (Madring 2026) es circuito urbano en vias publicas de la ciudad.
+"""
 
 # --------------------------------------------------------------------------
 # Estructuras de datos
@@ -160,6 +163,10 @@ class GeometriaPista:
     escape_ancho: np.ndarray
     escape_tipo: np.ndarray
     escape_lado: np.ndarray
+    escape_izq_ancho: np.ndarray
+    escape_izq_tipo: np.ndarray
+    escape_der_ancho: np.ndarray
+    escape_der_tipo: np.ndarray
     linea_off: np.ndarray
     hitos: tuple[tuple[str, float], ...]
     arbol: cKDTree = field(repr=False, default=None)  # type: ignore[assignment]
@@ -534,6 +541,12 @@ def preparar_geometria(pista: Any, paso: float = PASO_M) -> GeometriaPista:
     esc_ancho = np.zeros(n, dtype=np.float32)
     esc_tipo = np.zeros(n, dtype=np.uint8)
     esc_lado = np.zeros(n, dtype=np.int8)
+    esc_izq_ancho = np.zeros(n, dtype=np.float32)
+    esc_izq_tipo = np.zeros(n, dtype=np.uint8)
+    esc_izq_max = np.zeros(n, dtype=np.float32)
+    esc_der_ancho = np.zeros(n, dtype=np.float32)
+    esc_der_tipo = np.zeros(n, dtype=np.uint8)
+    esc_der_max = np.zeros(n, dtype=np.float32)
     for c in curvas:
         idx = np.arange(c.i_ini, c.i_fin) % n
         piano_ext[idx] = True
@@ -555,6 +568,19 @@ def preparar_geometria(pista: Any, paso: float = PASO_M) -> GeometriaPista:
         esc_ancho[im[mejor]] = perfil[mejor]
         esc_tipo[im[mejor]] = tipo
         esc_lado[im[mejor]] = -c.signo
+
+        # Perfiles independientes por lado: evitan cortes en guillotina entre curvas
+        # opuestas y suavizan la union entre escapes consecutivos del mismo lado.
+        if -c.signo == 1:
+            lado_ancho, lado_tipo, lado_max = esc_izq_ancho, esc_izq_tipo, esc_izq_max
+        else:
+            lado_ancho, lado_tipo, lado_max = esc_der_ancho, esc_der_tipo, esc_der_max
+        domina = perfil > lado_max[im]
+        lado_max[im[domina]] = perfil[domina]
+        lado_tipo[im[domina]] = tipo
+        lado_ancho[im] = (
+            lado_ancho[im] + perfil - (lado_ancho[im] * perfil) / ANCHO_ESCAPE_M
+        ).astype(np.float32)
 
     # Trazada: la linea de goma se desplaza hacia el interior de la curva.
     kappa_lenta = gaussian_filter1d(kappa, 40.0 / paso_real, mode="wrap")
@@ -590,6 +616,10 @@ def preparar_geometria(pista: Any, paso: float = PASO_M) -> GeometriaPista:
         escape_ancho=esc_ancho,
         escape_tipo=esc_tipo,
         escape_lado=esc_lado,
+        escape_izq_ancho=esc_izq_ancho,
+        escape_izq_tipo=esc_izq_tipo,
+        escape_der_ancho=esc_der_ancho,
+        escape_der_tipo=esc_der_tipo,
         linea_off=linea_off.astype(np.float32),
         hitos=hitos,
     )
@@ -1011,13 +1041,12 @@ def _dibujar_muros_urbanos(
     # Escapatoria pavimentada compacta en curvas (sin gravilla) suavizada por lado
     # para que el muro fluya sin escalones ni muescas en cambios de direccion.
     sigma_m = 18.0 / geom.paso
-    w_base = np.minimum(geom.escape_ancho * 0.22, 3.2)
-    w_izq_arr = gaussian_filter1d(np.where(geom.escape_lado == 1, w_base, 0.0), sigma_m, mode="wrap")
-    w_der_arr = gaussian_filter1d(np.where(geom.escape_lado == -1, w_base, 0.0), sigma_m, mode="wrap")
-    fi = np.clip(s_real / geom.paso, 0, geom.n - 1.001)
-    i0 = np.floor(fi).astype(np.int64)
+    w_izq_arr = gaussian_filter1d(np.minimum(geom.escape_izq_ancho * 0.22, 3.2), sigma_m, mode="wrap")
+    w_der_arr = gaussian_filter1d(np.minimum(geom.escape_der_ancho * 0.22, 3.2), sigma_m, mode="wrap")
+    fi = np.mod(s_real / geom.paso, geom.n)
+    i0 = np.floor(fi).astype(np.int64) % geom.n
     i1 = (i0 + 1) % geom.n
-    t_i = (fi - i0).astype(np.float32)
+    t_i = (fi - np.floor(fi)).astype(np.float32)
     w_izq = w_izq_arr[i0] * (1 - t_i) + w_izq_arr[i1] * t_i
     w_der = w_der_arr[i0] * (1 - t_i) + w_der_arr[i1] * t_i
     w_urb = np.where(lado == 1, w_izq, w_der)
@@ -1122,8 +1151,8 @@ def _fondo_permanente(
     sem = opc.semilla
     borde = np.maximum(e - hw, 0.0)
     ancho_banda = 7.0
-    fase_s = np.floor(s_u / 140.0) % 2  # cada ~140 u cambia el sentido de la siega
-    bandas = onda_cuadrada(borde / ancho_banda + 0.5 * fase_s, ancho_banda * ppu)
+    # Franjas continuas a lo largo del trazo (sin saltos de fase que produzcan costuras).
+    bandas = onda_cuadrada(borde / ancho_banda, ancho_banda * ppu)
     ang_f = 0.61
     prox = X * math.cos(ang_f) + Y * math.sin(ang_f)
     bandas_lejos = onda_cuadrada(prox / 26.0, 26.0 * vista.escala)
@@ -1250,12 +1279,15 @@ def renderizar(
     int_on = geom.piano_int[i] & (lado == -geom.lado_ext[i])
     wp = np.where(ext_on, wp_ext, np.where(int_on, wp_int, 0.0))
 
-    # Perfil de escape interpolado en s (evita escalones de 1 m a escala grande).
-    fi = np.clip(F["s"] / geom.paso, 0, geom.n - 1.001)
-    i0 = np.floor(fi).astype(np.int64)
-    t_i = (fi - i0).astype(np.float32)
-    w_esc = geom.escape_ancho[i0] * (1 - t_i) + geom.escape_ancho[np.minimum(i0 + 1, geom.n - 1)] * t_i
-    en_lado_esc = geom.escape_lado[i] == lado
+    # Perfil de escape interpolado en s por cada lado (evita escalones y guillotinas).
+    fi = np.mod(F["s"] / geom.paso, geom.n)
+    i0 = np.floor(fi).astype(np.int64) % geom.n
+    i1 = (i0 + 1) % geom.n
+    t_i = (fi - np.floor(fi)).astype(np.float32)
+    w_esc_izq = geom.escape_izq_ancho[i0] * (1 - t_i) + geom.escape_izq_ancho[i1] * t_i
+    w_esc_der = geom.escape_der_ancho[i0] * (1 - t_i) + geom.escape_der_ancho[i1] * t_i
+    w_esc = np.where(lado == 1, w_esc_izq, w_esc_der)
+    en_lado_esc = w_esc > 0.0
 
     # ---------------- Escapes o muros urbanos ----------------
     margen_mascara = 0.3 + max(wp_ext, wp_int)
@@ -1265,17 +1297,19 @@ def renderizar(
         )
         margen_mascara = max(margen_mascara, margen_muro)
     else:
-        activo = (w_esc > 0.2) & en_lado_esc & (e > hw)
+        activo = (w_esc > 0.2) & (e > hw)
         if activo.any():
             ia = np.flatnonzero(activo)
             ea = e[ia] - hw
-            piano_w = np.where(geom.piano_ext[i[ia]], wp_ext, 0.0)
+            piano_w = np.where(wp[ia] > 0, wp[ia], 0.0)
             irregular = 1.0 + 0.10 * (ruido_red(F["s"][ia] / 18.0, ea * 0 + 3.0, sem + 400) - 0.5)
             limite = piano_w + w_esc[ia] * irregular
             cob = np.clip((limite - ea) * ppu + 0.5, 0.0, 1.0) * np.clip(
                 (ea - piano_w + 0.5) * ppu + 0.5, 0.0, 1.0
             )
-            tipo = geom.escape_tipo[i[ia]]
+            tipo = np.where(
+                lado[ia] == 1, geom.escape_izq_tipo[i[ia]], geom.escape_der_tipo[i[ia]]
+            )
             xa, ya = X[ia], Y[ia]
             # grava: beige con motas y rastrillado a lo largo de la pista
             grano_g = fbm(xa, ya, 0.9, 4, sem + 410, m_px)
@@ -1456,23 +1490,51 @@ def nombre_corto(nombre: str) -> str:
     return nombre.split(" (")[0].strip() if " (" in nombre else nombre
 
 
-def agrupar_hitos(hitos: tuple[tuple[str, float], ...]) -> list[tuple[str, float]]:
-    """Fusiona hitos consecutivos con el mismo nombre corto (Ascari x3 -> 1).
+def _agrupar_hitos_con_miembros(
+    hitos: tuple[tuple[str, float], ...],
+    max_salto_m: float = 320.0,
+) -> list[tuple[str, float, tuple[float, ...]]]:
+    """Fusiona hitos consecutivos cercanos con el mismo nombre corto.
+
+    Solo une hitos cuya separacion respecto al anterior del grupo no supera
+    ``max_salto_m``: asi complejos enlazados como Ascari (~200 m entre vertices)
+    quedan en un unico rotulo, mientras curvas homonimas separadas por una
+    recta larga (First Curve T1/T2 o New Holland T13/T14) mantienen su rotulo
+    sobre cada curva.
 
     Args:
         hitos: Pares ``(nombre, s)`` del registro.
+        max_salto_m: Separacion maxima (m) entre hitos consecutivos del grupo.
 
     Returns:
-        Lista ``(nombre_corto, s_medio)`` sin repeticiones consecutivas.
+        Lista ``(nombre_corto, s_medio, miembros_s)``.
     """
     grupos: list[tuple[str, list[float]]] = []
     for nom, s in hitos:
         corto = nombre_corto(nom)
-        if grupos and grupos[-1][0] == corto:
-            grupos[-1][1].append(float(s))
+        sf = float(s)
+        if grupos and grupos[-1][0] == corto and abs(sf - grupos[-1][1][-1]) <= max_salto_m:
+            grupos[-1][1].append(sf)
         else:
-            grupos.append((corto, [float(s)]))
-    return [(n, float(np.mean(v))) for n, v in grupos]
+            grupos.append((corto, [sf]))
+    return [(n, float(np.mean(v)), tuple(v)) for n, v in grupos]
+
+
+def agrupar_hitos(
+    hitos: tuple[tuple[str, float], ...],
+    max_salto_m: float = 320.0,
+) -> list[tuple[str, float]]:
+    """Fusiona hitos consecutivos cercanos con el mismo nombre corto (Ascari x3 -> 1).
+
+    Args:
+        hitos: Pares ``(nombre, s)`` del registro.
+        max_salto_m: Separacion maxima (m) entre hitos consecutivos para
+            fusionarlos en un unico rotulo.
+
+    Returns:
+        Lista ``(nombre_corto, s_medio)`` sin repeticiones consecutivas cercanas.
+    """
+    return [(n, s_med) for n, s_med, _ in _agrupar_hitos_con_miembros(hitos, max_salto_m)]
 
 
 def _suma_rect(ii: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> int:
@@ -1544,7 +1606,35 @@ def dibujar_rotulos(
                 return True
         return False
 
-    for nombre, s in agrupar_hitos(geom.hitos):
+    def en_cuadro(u: float, v: float) -> bool:
+        """True si el punto ancla de la curva esta dentro del fotograma visible."""
+        return 4.0 <= u <= W - 4.0 and 4.0 <= v <= H - 4.0
+
+    for nombre, s_medio, miembros in _agrupar_hitos_con_miembros(geom.hitos):
+        visibles: list[tuple[float, float, float]] = []
+        for sm in miembros:
+            jm = int(round(sm / geom.paso)) % geom.n
+            um, vm = vista.mundo_a_px(geom.x[jm], geom.y[jm])
+            if en_cuadro(float(um), float(vm)):
+                visibles.append((sm, float(um), float(vm)))
+
+        j_med = int(round(s_medio / geom.paso)) % geom.n
+        u_med, v_med = vista.mundo_a_px(geom.x[j_med], geom.y[j_med])
+        med_visible = en_cuadro(float(u_med), float(v_med))
+
+        # Si el complejo completo esta en pantalla se usa su punto medio; en
+        # acercamientos de detalle (p. ej. Chicane o Castillo) se ancla al
+        # vertice visible mas centrado y se omiten curvas fuera de pantalla.
+        if med_visible and len(visibles) == len(miembros):
+            s = s_medio
+        elif visibles:
+            s = min(
+                visibles,
+                key=lambda item: (item[1] - W / 2.0) ** 2 + (item[2] - H / 2.0) ** 2,
+            )[0]
+        else:
+            continue
+
         j = int(round(s / geom.paso)) % geom.n
         u0, v0 = vista.mundo_a_px(geom.x[j], geom.y[j])
         un, vn = vista.mundo_a_px(geom.x[j] + geom.nx[j], geom.y[j] + geom.ny[j])

@@ -263,7 +263,7 @@ def test_modo_urbano_monaco_sin_pasto_ni_gravilla(geoms):
 
 def test_modo_urbano_reutilizable_en_otros_circuitos(geoms):
     """El modo urbano funciona para otros callejeros y se puede forzar por opcion."""
-    for clave in ("azerbaiyan", "singapur", "las-vegas"):
+    for clave in ("azerbaiyan", "singapur", "las-vegas", "arabia", "madrid"):
         assert rp.es_pista_urbana(clave), clave
 
     g_it = geoms["italia"]
@@ -297,3 +297,60 @@ def test_escapes_asfalto_con_textura_no_gris_plano(geoms):
         assert en_escape_asf.sum() > 200, escala
         pix = img[en_escape_asf]
         assert float(pix.std()) > 4.0, (escala, float(pix.std()))
+
+
+def test_rotulos_detalle_curva_protagonista_y_sin_anclas_fuera(geoms):
+    """En vistas de detalle aparece el rotulo principal y ninguno con ancla fuera."""
+    casos = ("miami", "azerbaiyan", "barein", "paises-bajos", "las-vegas")
+    for clave in casos:
+        g = geoms[clave]
+        objetivo = rps.CURVA_DETALLE[clave]
+        s_obj = dict(g.hitos)[objetivo]
+        vista = rp.vista_detalle(g, s_obj, escala=5.0, ancho=1920, alto=1080)
+        img, info = rp.renderizar(g, vista, rp.Opciones(arboles=False, vineta=False, grano=False))
+        img, rotulos = rp.dibujar_rotulos(img, g, vista, info)
+        del img
+        textos = [r["texto"] for r in rotulos]
+        assert rp.nombre_corto(objetivo) in textos, (clave, textos)
+        for r in rotulos:
+            j = int(round(r["s"] / g.paso)) % g.n
+            u0, v0 = vista.mundo_a_px(g.x[j], g.y[j])
+            assert 0.0 <= u0 <= 1920.0 and 0.0 <= v0 <= 1080.0, (clave, r["texto"], u0, v0)
+
+
+def test_agrupar_hitos_no_fusiona_rectas_largas(geoms):
+    """No agrupa curvas homonimas separadas por una recta larga (First Curve, New Holland)."""
+    jp = rp.agrupar_hitos(geoms["japon"].hitos)
+    assert [n for n, _ in jp].count("First Curve") == 2
+
+    es = rp.agrupar_hitos(geoms["espana"].hitos)
+    assert [n for n, _ in es].count("New Holland") == 2
+
+
+def test_escapes_por_lado_sin_corte_guillotina(geoms):
+    """Los perfiles de escape izquierdo y derecho varian suavemente sin cortes abruptos."""
+    for clave in ("japon", "canada", "miami"):
+        g = geoms[clave]
+        for arr in (g.escape_izq_ancho, g.escape_der_ancho):
+            dif = np.abs(np.diff(np.append(arr, arr[0])))
+            # Paso ~1 m: la transicion suave nunca da saltos > 1.5 m por muestra.
+            assert float(dif.max()) < 1.5, (clave, float(dif.max()))
+        # En Japon y Canada coexisten escapes en lados opuestos en transiciones opuestas.
+        if clave in ("japon", "canada"):
+            assert np.any((g.escape_izq_ancho > 1.0) & (g.escape_der_ancho > 1.0)), clave
+
+
+def test_siega_continua_sin_salto_de_fase(geoms):
+    """Las franjas de siega del pasto no presentan saltos bruscos en s=0 ni s=140."""
+    g = geoms["china"]
+    for s_centro in (0.0, 140.0):
+        vista = rp.vista_detalle(g, s_centro, escala=5.0, ancho=640, alto=360)
+        img, _ = rp.renderizar(g, vista, rp.Opciones(arboles=False, vineta=False, grano=False))
+        campos = rp._campos(g, vista)
+        borde = campos["d"] - g.semiancho
+        en_banda = ((borde > 9.0) & (borde < 11.0) & (campos["lat"] > 0)).reshape(360, 640)
+        assert en_banda.sum() > 200
+        cols = np.flatnonzero(en_banda.any(axis=0))
+        medias = np.array([img[:, c, 1][en_banda[:, c]].mean() for c in cols])
+        # Un salto de fase en la siega provoca un escalon de ~13 niveles; sin el queda < 5.
+        assert float(np.max(np.abs(np.diff(medias)))) < 5.0, (s_centro, float(np.max(np.abs(np.diff(medias)))))
